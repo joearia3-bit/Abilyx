@@ -51,10 +51,12 @@ const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
 const SEARCH_METERS = 2000;
 const PINS_KEY = 'abilyx_saved_spots';
 const ONBOARD_KEY = 'abilyx_onboarded';
+const ORS_KEY_NAME = 'abilyx_ors_key';
 const STOP_SECONDS = 20;
 const STOP_RADIUS_M = 8;
 const OFFER_COOLDOWN_MS = 10 * 60 * 1000;
-const HELP_TEXT = 'You can say: where am I. Save this spot, or save my house, or save my shop. Nearest market or shop. The name of a saved spot, to be guided there. List my spots. Forget a spot, then its name. Stop guidance. Turn off GPS. Show map or hide map. Repeat. Or help.';
+const OFF_ROUTE_METERS = 40;
+const HELP_TEXT = 'You can say: where am I. Save this spot, or save my house, or save my shop. Nearest market or shop. The name of a saved spot, to be guided there. Next turn. List my spots. Forget a spot, then its name. Stop guidance. Turn off GPS. Show map or hide map. Repeat. Or help.';
 
 let watchId = null;
 let here = null;            // latest GPS fix {lat, lon, accuracy}
@@ -62,6 +64,9 @@ let anchor = null;          // fix used to work out walking direction
 let walkHeading = null;     // direction you are walking, degrees from north
 let trail = [];             // recent positions for the map
 let target = null;          // {name, lat, lon}
+let route = null;           // {coords, steps, index, stage} from the walking route
+let routeBusy = false;      // true while a route is being planned or recalculated
+let lastReroute = 0;
 let lastTurnKey = null;
 let lastSpokenMeters = null;
 let lastSpeechTime = 0;
@@ -75,7 +80,7 @@ let stillAnchor = null;
 let stillSince = 0;
 let lastOfferTime = 0;
 let declinedPlaces = [];
-let map = null, mapCentered = false, userDot = null, trailLine = null, targetLine = null, spotLayer = null;
+let map = null, mapCentered = false, userDot = null, trailLine = null, routeLine = null, spotLayer = null;
 
 /* ---------- Voice output and audio cues ---------- */
 function speak(text) {
@@ -159,6 +164,19 @@ function turnPhrase(key) {
   return phrases[key];
 }
 
+function roundTo5(m) {
+  return Math.max(5, Math.round(m / 5) * 5);
+}
+
+function distanceToLine(p, coords) {
+  let best = Infinity;
+  for (const c of coords) {
+    const d = distanceMeters(p, c);
+    if (d < best) best = d;
+  }
+  return best;
+}
+
 /* ---------- GPS ---------- */
 function errorMessage(err) {
   switch (err.code) {
@@ -236,6 +254,8 @@ function stopAll() {
   anchor = null;
   walkHeading = null;
   target = null;
+  route = null;
+  routeBusy = false;
   sampling = null;
   awaitingName = false;
   awaitingYesNo = false;
@@ -395,17 +415,144 @@ function checkStopped(fix) {
   offerToSave('You have stopped here. Would you like to save this place? Tap, then say yes or no.');
 }
 
+/* ---------- Walking routes ---------- */
+function getRouteKey() {
+  let key = localStorage.getItem(ORS_KEY_NAME);
+  if (!key) {
+    key = (prompt('Helper: paste your free OpenRouteService key once. Leave blank to use straight-line guidance.') || '').trim();
+    if (key) localStorage.setItem(ORS_KEY_NAME, key);
+  }
+  return key || null;
+}
+
+async function fetchRoute(from, to) {
+  const key = getRouteKey();
+  if (!key) throw new Error('no key');
+
+  const res = await fetch('https://api.openrouteservice.org/v2/directions/foot-walking/geojson', {
+    method: 'POST',
+    headers: { 'Authorization': key, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      coordinates: [[from.lon, from.lat], [to.lon, to.lat]],
+      instructions: true,
+      language: 'en',
+      units: 'm'
+    })
+  });
+  if (!res.ok) throw new Error('route failed');
+
+  const data = await res.json();
+  const feature = data.features[0];
+  const coords = feature.geometry.coordinates.map(c => ({ lat: c[1], lon: c[0] }));
+  const steps = feature.properties.segments[0].steps.map(s => ({
+    instruction: s.instruction,
+    startPt: coords[s.way_points[0]]
+  }));
+  return { coords, steps, index: 0, stage: 0 };
+}
+
+async function planRoute() {
+  if (!here || !target) {
+    routeBusy = false;
+    return;
+  }
+  try {
+    route = await fetchRoute(here, target);
+    lastSpeechTime = Date.now();
+    speak('Walking route ready. I will guide you turn by turn.');
+  } catch (err) {
+    route = null;
+    speak(err.message === 'no key'
+      ? 'No walking route key is set, so I will guide you in a straight line. That can lead through buildings or roads, so use care.'
+      : 'I could not get a walking route. I will guide you in a straight line. Use care.');
+  }
+  routeBusy = false;
+}
+
+async function reroute() {
+  if (!here || !target) return;
+  routeBusy = true;
+  speak('Recalculating your route.');
+  try {
+    route = await fetchRoute(here, target);
+    lastSpeechTime = Date.now();
+  } catch {
+    speak('I could not recalculate the route. Keep walking carefully and I will try again.');
+  }
+  routeBusy = false;
+}
+
+function guideRoute() {
+  const now = Date.now();
+
+  if (distanceToLine(here, route.coords) > OFF_ROUTE_METERS) {
+    if (now - lastReroute > 20000) {
+      lastReroute = now;
+      reroute();
+    }
+    return;
+  }
+
+  const step = route.steps[route.index];
+  if (!step) return;
+
+  const d = distanceMeters(here, step.startPt);
+  const sinceSpeech = now - lastSpeechTime;
+
+  const advance = () => {
+    route.index++;
+    route.stage = 0;
+    lastSpeechTime = Date.now();
+  };
+
+  if (route.stage === 0) {
+    if (d <= 15 && sinceSpeech > 2000) {
+      speak(`${step.instruction}.`);
+      advance();
+    } else if (d <= 60 && sinceSpeech > 3000) {
+      speak(`In about ${roundTo5(d)} meters, ${step.instruction}.`);
+      route.stage = 1;
+      lastSpeechTime = now;
+    }
+  } else {
+    if (d <= 15 && sinceSpeech > 2000) {
+      speak(`${step.instruction}.`);
+      advance();
+    } else if (sinceSpeech > 30000) {
+      speak(`Keep walking. In about ${roundTo5(d)} meters, ${step.instruction}.`);
+      lastSpeechTime = now;
+    }
+  }
+}
+
+function sayNextTurn() {
+  if (!route || !here) {
+    speak('No walking route is active right now.');
+    return;
+  }
+  const step = route.steps[route.index];
+  if (!step) {
+    speak('You are nearly at your destination.');
+    return;
+  }
+  const d = Math.round(distanceMeters(here, step.startPt));
+  speak(`${step.instruction}, in about ${roundTo5(d)} meters.`);
+}
+
 /* ---------- Guidance with each movement ---------- */
-function startGuidance(t) {
+function startGuidance(t, intro) {
   target = t;
+  route = null;
+  routeBusy = true;
   lastTurnKey = null;
   lastSpokenMeters = null;
-  lastSpeechTime = Date.now(); // give the opening message time to finish
+  lastSpeechTime = Date.now();
   updateMap(true);
+  speak(intro).then(planRoute);
 }
 
 function guide() {
-  if (listening || awaitingYesNo || !here || !target) return;
+  if (listening || awaitingYesNo || routeBusy || !here || !target) return;
 
   const dist = distanceMeters(here, target);
   const arriveRadius = Math.min(Math.max(8, here.accuracy), 15);
@@ -413,12 +560,19 @@ function guide() {
     const name = target.name;
     const alreadySaved = loadSpots().some(sp => distanceMeters(sp, here) < 30);
     target = null;
+    route = null;
     updateMap();
     if (alreadySaved) speak(`You have arrived at ${name}.`);
     else offerToSave(`You have arrived at ${name}. Would you like to save this place? Tap, then say yes or no.`);
     return;
   }
 
+  if (route) {
+    guideRoute();
+    return;
+  }
+
+  // Straight-line fallback when no walking route is available
   const meters = Math.round(dist);
   const bearing = bearingDeg(here, target);
   const key = walkHeading === null ? 'unknown' : turnKey(angleDiff(bearing, walkHeading));
@@ -427,8 +581,6 @@ function guide() {
   const turnChanged = key !== lastTurnKey;
   const progressed = lastSpokenMeters === null || Math.abs(lastSpokenMeters - meters) >= 25;
 
-  // Speak when the direction changes, after 25 meters of progress, or every 25 seconds.
-  // Speaking on every GPS update would be unusable.
   const shouldSpeak =
     (turnChanged && sinceSpeech > 4000) ||
     (progressed && sinceSpeech > 8000) ||
@@ -451,12 +603,16 @@ function goToSpot(spot) {
     speak('Still finding your position. Wait a moment and try again.');
     return;
   }
-  startGuidance({ name: spot.name, lat: spot.lat, lon: spot.lon });
-  speak(`Okay. Taking you to ${spot.name}. I will guide you step by step.`);
+  startGuidance(
+    { name: spot.name, lat: spot.lat, lon: spot.lon },
+    `Okay. Taking you to ${spot.name}. Planning a walking route.`
+  );
 }
 
 function stopGuidance() {
   target = null;
+  route = null;
+  routeBusy = false;
   updateMap();
   speak('Guidance stopped. GPS is still on.');
 }
@@ -506,8 +662,10 @@ out center 200;`;
     }
 
     const best = places[0];
-    startGuidance({ name: best.name, lat: best.lat, lon: best.lon });
-    speak(`The nearest is ${best.name}, about ${Math.round(best.meters)} meters away. I will guide you step by step.`);
+    startGuidance(
+      { name: best.name, lat: best.lat, lon: best.lon },
+      `The nearest is ${best.name}, about ${Math.round(best.meters)} meters away. Planning a walking route.`
+    );
   } catch {
     speak('Could not search right now. Check your internet connection and try again.');
   }
@@ -523,7 +681,7 @@ function ensureMap() {
     attribution: '&copy; OpenStreetMap contributors'
   }).addTo(map);
   trailLine = L.polyline([], { color: '#ffd400', weight: 4 }).addTo(map);
-  targetLine = L.polyline([], { color: '#ff5555', weight: 3, dashArray: '8 8' }).addTo(map);
+  routeLine = L.polyline([], { color: '#00aaff', weight: 6 }).addTo(map);
   spotLayer = L.layerGroup().addTo(map);
   return true;
 }
@@ -559,7 +717,7 @@ function updateMap(recenter = false) {
   }
 
   trailLine.setLatLngs(trail.map(p => [p.lat, p.lon]));
-  targetLine.setLatLngs(target ? [ll, [target.lat, target.lon]] : []);
+  routeLine.setLatLngs(route ? route.coords.map(p => [p.lat, p.lon]) : []);
 
   if (recenter || !mapCentered) {
     map.setView(ll, 17);
@@ -635,6 +793,7 @@ function handleCommand(raw) {
 
   if (cmd.includes('help')) { speak(HELP_TEXT); return; }
   if (cmd.includes('repeat')) { speak(lastSpoken); return; }
+  if (cmd.includes('next turn') || cmd.includes('what next')) { sayNextTurn(); return; }
   if (cmd.includes('show map')) { toggleMap(true); return; }
   if (cmd.includes('hide map')) { toggleMap(false); return; }
   if (cmd.includes('where am i') || cmd.includes('where i am') || cmd.includes('my location')) {
