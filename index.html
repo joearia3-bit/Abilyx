@@ -4,77 +4,82 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Abilyx - Voice Guide</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
 <style>
-  body {
-    margin: 0;
-    font-family: Arial, Helvetica, sans-serif;
+  html, body { margin: 0; height: 100%; background: #000; }
+  #talk {
+    position: fixed;
+    top: 0;
+    left: 0;
+    width: 100%;
+    height: 100%;
+    border: none;
+    border-radius: 0;
     background: #000;
     color: #fff;
-    min-height: 100vh;
     display: flex;
     flex-direction: column;
     align-items: center;
+    justify-content: center;
+    gap: 24px;
     padding: 24px;
-    gap: 16px;
-  }
-  h1 { font-size: 2.4rem; margin: 0; color: #ffd400; }
-  p.sub { font-size: 1.2rem; margin: 0; }
-  button {
-    width: 100%;
-    max-width: 420px;
-    padding: 22px;
-    font-size: 1.4rem;
-    font-weight: bold;
-    border: 4px solid #ffd400;
-    border-radius: 18px;
-    background: #111;
-    color: #fff;
+    box-sizing: border-box;
+    font-family: Arial, Helvetica, sans-serif;
     cursor: pointer;
+    z-index: 2;
   }
-  button.primary { background: #ffd400; color: #000; }
-  button.danger { border-color: #ff5555; }
-  button:focus { outline: 6px solid #00e5ff; }
-  #status {
-    font-size: 1.3rem;
-    line-height: 1.6;
-    max-width: 420px;
-    text-align: center;
-    min-height: 4em;
-  }
+  body.with-map #talk { height: 34%; }
+  #talk:focus { outline: 8px solid #00e5ff; outline-offset: -8px; }
+  .title { font-size: 2.8rem; font-weight: bold; color: #ffd400; }
+  #status { font-size: 1.6rem; line-height: 1.5; text-align: center; max-width: 600px; }
+  #mapWrap { display: none; position: fixed; left: 0; right: 0; bottom: 0; height: 66%; z-index: 1; }
+  body.with-map #mapWrap { display: block; }
+  #map { width: 100%; height: 100%; }
 </style>
 </head>
 <body>
-<h1>Abilyx</h1>
-<p class="sub">Voice Guide to a Place</p>
+<button id="talk" type="button">
+  <span class="title">Abilyx</span>
+  <span id="status">Tap anywhere to start. Then wait for the beep and speak.</span>
+</button>
+<div id="mapWrap" aria-hidden="true"><div id="map"></div></div>
 
-<button id="startBtn" class="primary">Start GPS</button>
-<button id="whereBtn">Where am I?</button>
-<button id="saveBtn">Save this spot</button>
-<button id="nearestBtn">Go to nearest market or shop</button>
-<button id="voiceBtn">Speak a command</button>
-<button id="stopBtn" class="danger">Stop</button>
-
-<div id="status" aria-live="polite">Press Start GPS to begin.</div>
-
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script>
 const statusEl = document.getElementById('status');
-const MOVE_ANNOUNCE_METERS = 15;
-const GUIDE_EVERY_MS = 6000;
+const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
 const SEARCH_METERS = 2000;
 const PINS_KEY = 'abilyx_saved_spots';
-const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+const ONBOARD_KEY = 'abilyx_onboarded';
+const STOP_SECONDS = 20;
+const STOP_RADIUS_M = 8;
+const OFFER_COOLDOWN_MS = 10 * 60 * 1000;
+const HELP_TEXT = 'You can say: where am I. Save this spot, or save my house, or save my shop. Nearest market or shop. The name of a saved spot, to be guided there. List my spots. Forget a spot, then its name. Stop guidance. Turn off GPS. Show map or hide map. Repeat. Or help.';
 
 let watchId = null;
-let here = null;          // latest GPS fix {lat, lon, accuracy}
-let anchor = null;        // fix used to work out which way you are walking
-let walkHeading = null;   // direction you are walking, degrees from north
-let lastAnnounced = null;
-let target = null;        // {name, lat, lon} where the user is going
-let lastGuideTime = 0;
-let sampling = null;      // used while pinning a spot
+let here = null;            // latest GPS fix {lat, lon, accuracy}
+let anchor = null;          // fix used to work out walking direction
+let walkHeading = null;     // direction you are walking, degrees from north
+let trail = [];             // recent positions for the map
+let target = null;          // {name, lat, lon}
+let lastTurnKey = null;
+let lastSpokenMeters = null;
+let lastSpeechTime = 0;
+let sampling = null;        // used while recording a spot
+let listening = false;
+let awaitingName = false;
+let awaitingYesNo = false;
+let firstTapDone = false;
+let lastSpoken = '';
+let stillAnchor = null;
+let stillSince = 0;
+let lastOfferTime = 0;
+let declinedPlaces = [];
+let map = null, mapCentered = false, userDot = null, trailLine = null, targetLine = null, spotLayer = null;
 
-/* ---------- Voice output ---------- */
+/* ---------- Voice output and audio cues ---------- */
 function speak(text) {
+  lastSpoken = text;
   statusEl.textContent = text;
   return new Promise(resolve => {
     if (!('speechSynthesis' in window)) return resolve();
@@ -85,6 +90,21 @@ function speak(text) {
     u.onerror = resolve;
     speechSynthesis.speak(u);
   });
+}
+
+function beep() {
+  try {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    const ctx = new Ctx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.frequency.value = 880;
+    gain.gain.value = 0.2;
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + 0.15);
+  } catch {}
 }
 
 /* ---------- Maths ---------- */
@@ -107,7 +127,7 @@ function bearingDeg(a, b) {
   return (Math.atan2(y, x) * 180 / Math.PI + 360) % 360;
 }
 
-// Positive result = target is on your right, negative = on your left
+// Positive = target is on your right, negative = on your left
 function angleDiff(bearing, heading) {
   return ((bearing - heading + 540) % 360) - 180;
 }
@@ -117,22 +137,35 @@ function compassWord(deg) {
   return names[Math.round(deg / 45) % 8];
 }
 
-function turnWords(diff) {
-  const side = diff > 0 ? 'right' : 'left';
+function turnKey(diff) {
+  if (diff === null) return 'unknown';
   const size = Math.abs(diff);
-  if (size < 20) return 'Keep straight ahead';
-  if (size < 60) return `Bear slightly ${side}`;
-  if (size < 135) return `Turn ${side}`;
-  return 'Turn around';
+  const side = diff > 0 ? 'right' : 'left';
+  if (size < 20) return 'straight';
+  if (size < 60) return 'slight-' + side;
+  if (size < 135) return side;
+  return 'around';
 }
 
-/* ---------- GPS helpers ---------- */
+function turnPhrase(key) {
+  const phrases = {
+    straight: 'Keep going straight',
+    'slight-left': 'Bear slightly left',
+    'slight-right': 'Bear slightly right',
+    left: 'Turn left',
+    right: 'Turn right',
+    around: 'Turn around'
+  };
+  return phrases[key];
+}
+
+/* ---------- GPS ---------- */
 function errorMessage(err) {
   switch (err.code) {
-    case 1: return 'Location permission was denied. Please allow location for this site in your phone settings.';
+    case 1: return 'Location permission was denied. Allow location for this site in your phone settings.';
     case 2: return 'Your position is not available. Try going outside or turning on location.';
-    case 3: return 'GPS is taking too long. Please try again.';
-    default: return 'A GPS error happened. Please try again.';
+    case 3: return 'GPS is taking too long. Try again.';
+    default: return 'A GPS error happened. Try again.';
   }
 }
 
@@ -152,62 +185,62 @@ async function getPlaceName(lat, lon) {
   }
 }
 
-async function announce(fix, force = false) {
-  if (!force && lastAnnounced && distanceMeters(lastAnnounced, fix) < MOVE_ANNOUNCE_METERS) return;
-  lastAnnounced = fix;
-  const place = await getPlaceName(fix.lat, fix.lon);
-  const where = place
-    ? `You are near ${place}.`
-    : `Your position is latitude ${fix.lat.toFixed(5)}, longitude ${fix.lon.toFixed(5)}.`;
-  speak(`${where} GPS accuracy is about ${Math.round(fix.accuracy)} meters.`);
+function beginGPS() {
+  if (!('geolocation' in navigator)) {
+    speak('Sorry, this phone cannot use GPS.');
+    return;
+  }
+  if (watchId !== null) return;
+  watchId = navigator.geolocation.watchPosition(
+    onPosition,
+    err => speak(errorMessage(err)),
+    { enableHighAccuracy: true, maximumAge: 2000, timeout: 20000 }
+  );
 }
 
-/* ---------- Saved spots (kept on this phone) ---------- */
-function loadSpots() {
-  try { return JSON.parse(localStorage.getItem(PINS_KEY)) || []; } catch { return []; }
-}
-
-function saveSpots(spots) {
-  localStorage.setItem(PINS_KEY, JSON.stringify(spots));
-}
-
-/* ---------- Main GPS flow ---------- */
 function onPosition(pos) {
   const fix = toFix(pos);
   here = fix;
 
-  // Track walking direction using movement of more than 6 meters
+  const last = trail[trail.length - 1];
+  if (!last || distanceMeters(last, fix) > 2) {
+    trail.push({ lat: fix.lat, lon: fix.lon });
+    if (trail.length > 300) trail.shift();
+  }
+
+  // Walking direction: updated when you have moved more than 6 meters
   if (!anchor) anchor = fix;
   if (distanceMeters(anchor, fix) > 6) {
     walkHeading = bearingDeg(anchor, fix);
     anchor = fix;
   }
 
+  updateMap();
+
   if (sampling) {
     sampling.points.push(fix);
     if (sampling.points.length >= 8) finishSave();
     return;
   }
-
-  if (target) guide();
-  else announce(fix);
+  if (target) {
+    guide();
+    return;
+  }
+  checkStopped(fix);
 }
 
-function startGPS() {
-  if (!('geolocation' in navigator)) {
-    speak('Sorry, this phone cannot use GPS.');
-    return;
-  }
-  if (watchId !== null) {
-    speak('GPS is already running.');
-    return;
-  }
-  speak('Starting GPS. Please wait.');
-  watchId = navigator.geolocation.watchPosition(
-    onPosition,
-    err => speak(errorMessage(err)),
-    { enableHighAccuracy: true, maximumAge: 3000, timeout: 20000 }
-  );
+function stopAll() {
+  if (watchId !== null) navigator.geolocation.clearWatch(watchId);
+  watchId = null;
+  here = null;
+  anchor = null;
+  walkHeading = null;
+  target = null;
+  sampling = null;
+  awaitingName = false;
+  awaitingYesNo = false;
+  stillAnchor = null;
+  speak('GPS is off. Tap the screen to turn it back on.');
 }
 
 function whereAmI() {
@@ -217,45 +250,85 @@ function whereAmI() {
   }
   speak('Finding your position.');
   navigator.geolocation.getCurrentPosition(
-    pos => announce(toFix(pos), true),
+    pos => announce(toFix(pos)),
     err => speak(errorMessage(err)),
     { enableHighAccuracy: true, timeout: 20000 }
   );
 }
 
-function stopAll() {
-  if (watchId !== null) navigator.geolocation.clearWatch(watchId);
-  watchId = null;
-  here = null;
-  anchor = null;
-  walkHeading = null;
-  lastAnnounced = null;
-  target = null;
-  sampling = null;
-  speak('Stopped. GPS and guidance are off.');
+async function announce(fix) {
+  const place = await getPlaceName(fix.lat, fix.lon);
+  const where = place
+    ? `You are near ${place}.`
+    : `Your position is latitude ${fix.lat.toFixed(5)}, longitude ${fix.lon.toFixed(5)}.`;
+  speak(`${where} GPS accuracy is about ${Math.round(fix.accuracy)} meters.`);
 }
 
-function stopGuidance() {
-  target = null;
-  speak('Guidance stopped. GPS is still on.');
+/* ---------- Saved spots ---------- */
+function loadSpots() {
+  try { return JSON.parse(localStorage.getItem(PINS_KEY)) || []; } catch { return []; }
 }
 
-/* ---------- Pinning a precise spot ---------- */
-function startSave() {
+function saveSpots(spots) {
+  localStorage.setItem(PINS_KEY, JSON.stringify(spots));
+}
+
+function offerToSave(question) {
+  lastOfferTime = Date.now();
+  awaitingYesNo = true;
+  speak(question);
+}
+
+function handleYesNo(cmd) {
+  const yes = /\b(yes|yeah|yep|sure|okay|ok)\b/.test(cmd);
+  const no = /\b(no|nope|not now|later)\b/.test(cmd);
+  if (!yes && !no) return false;
+
+  awaitingYesNo = false;
+  if (no) {
+    if (here) declinedPlaces.push({ lat: here.lat, lon: here.lon });
+    speak('Okay. I will not save this place.');
+    return true;
+  }
+  awaitingName = true;
+  speak('What name should I save this place as? For example: house, shop, or my stall. Wait for the beep, then say the name.')
+    .then(listen);
+  return true;
+}
+
+function askSpotName() {
   if (watchId === null) {
-    speak('Press Start GPS first, then save the spot.');
+    speak('GPS is off. Tap the screen to turn it on, then try again.');
     return;
   }
   if (!here) {
-    speak('Still waiting for your position. Please wait a moment and try again.');
+    speak('Still finding your position. Wait a moment and try again.');
     return;
   }
-  const name = (prompt('Name this spot, for example: My stall') || '').trim();
-  if (!name) {
-    speak('Spot not saved.');
+  awaitingName = true;
+  speak('What is the name of this spot? Wait for the beep, then say the name.').then(listen);
+}
+
+function finishNaming(raw) {
+  awaitingName = false;
+  if (!raw.trim()) {
+    speak('I did not get a name. Say save this spot to try again.');
     return;
   }
-  speak(`Hold still at ${name}. Recording the exact spot.`);
+  startRecording(raw);
+}
+
+function startRecording(rawName) {
+  const name = rawName.replace(/^(my|the|a) /i, '').trim();
+  if (watchId === null) {
+    speak('GPS is off. Tap the screen to turn it on, then try again.');
+    return;
+  }
+  if (!here) {
+    speak('Still finding your position. Wait a moment and try again.');
+    return;
+  }
+  speak(`Saving ${name}. Hold still while I record the exact spot.`);
   const current = { name, points: [] };
   sampling = current;
   // Finish after 30 seconds even if fewer readings arrived
@@ -267,7 +340,11 @@ function finishSave() {
   sampling = null;
   if (!s) return;
 
-  const pts = s.points.length ? s.points : [here];
+  const pts = s.points.length ? s.points : (here ? [here] : []);
+  if (!pts.length) {
+    speak('I could not record the spot. Make sure GPS is on and try again.');
+    return;
+  }
   const lat = pts.reduce((sum, p) => sum + p.lat, 0) / pts.length;
   const lon = pts.reduce((sum, p) => sum + p.lon, 0) / pts.length;
   const accuracy = Math.round(pts.reduce((sum, p) => sum + p.accuracy, 0) / pts.length);
@@ -275,50 +352,119 @@ function finishSave() {
   const spots = loadSpots().filter(sp => sp.name.toLowerCase() !== s.name.toLowerCase());
   spots.push({ name: s.name, lat, lon, accuracy });
   saveSpots(spots);
+  drawSpots();
 
-  speak(`Saved ${s.name}. The spot is pinned with about ${accuracy} meters accuracy. Say go to ${s.name} to be guided there.`);
+  speak(`Saved ${s.name}, with about ${accuracy} meters accuracy. You can say its name at any time to be guided there.`);
 }
 
-/* ---------- Guidance ---------- */
-function guide(force = false) {
-  if (!here || !target) return;
+function listSpots() {
+  const spots = loadSpots();
+  if (!spots.length) {
+    speak('You have no saved spots yet. Stand at a place and say save this spot.');
+    return;
+  }
+  speak(`You have ${spots.length} saved spots: ${spots.map(s => s.name).join(', ')}. Say one of these names to be guided there.`);
+}
+
+function forgetSpot(rawName) {
+  const n = rawName.replace(/^(my|the|a) /i, '').trim().toLowerCase();
+  const spots = loadSpots();
+  const left = spots.filter(sp => sp.name.toLowerCase() !== n);
+  if (left.length === spots.length) {
+    speak(`I could not find a saved spot called ${n}. Say list my spots to hear them.`);
+    return;
+  }
+  saveSpots(left);
+  drawSpots();
+  speak(`Forgot ${n}.`);
+}
+
+/* ---------- Asking to save places you stop at ---------- */
+function checkStopped(fix) {
+  if (!stillAnchor || distanceMeters(stillAnchor, fix) > STOP_RADIUS_M) {
+    stillAnchor = fix;
+    stillSince = Date.now();
+    return;
+  }
+  if ((Date.now() - stillSince) / 1000 < STOP_SECONDS) return;
+  if (awaitingYesNo || awaitingName || listening || sampling) return;
+  if (Date.now() - lastOfferTime < OFFER_COOLDOWN_MS) return;
+  if (declinedPlaces.some(p => distanceMeters(p, fix) < 30)) return;
+  if (loadSpots().some(sp => distanceMeters(sp, fix) < 30)) return;
+  stillSince = Date.now(); // wait another full period before asking again
+  offerToSave('You have stopped here. Would you like to save this place? Tap, then say yes or no.');
+}
+
+/* ---------- Guidance with each movement ---------- */
+function startGuidance(t) {
+  target = t;
+  lastTurnKey = null;
+  lastSpokenMeters = null;
+  lastSpeechTime = Date.now(); // give the opening message time to finish
+  updateMap(true);
+}
+
+function guide() {
+  if (listening || awaitingYesNo || !here || !target) return;
 
   const dist = distanceMeters(here, target);
-  if (dist <= Math.min(Math.max(8, here.accuracy), 15)) {
-    speak(`You have arrived at ${target.name}.`);
+  const arriveRadius = Math.min(Math.max(8, here.accuracy), 15);
+  if (dist <= arriveRadius) {
+    const name = target.name;
+    const alreadySaved = loadSpots().some(sp => distanceMeters(sp, here) < 30);
     target = null;
+    updateMap();
+    if (alreadySaved) speak(`You have arrived at ${name}.`);
+    else offerToSave(`You have arrived at ${name}. Would you like to save this place? Tap, then say yes or no.`);
     return;
   }
-
-  const now = Date.now();
-  if (!force && now - lastGuideTime < GUIDE_EVERY_MS) return;
-  lastGuideTime = now;
 
   const meters = Math.round(dist);
-  if (walkHeading === null) {
-    const dir = compassWord(bearingDeg(here, target));
-    speak(`${target.name} is ${meters} meters away, toward the ${dir}. Walk a few steps so I can learn which way you are facing.`);
-    return;
-  }
+  const bearing = bearingDeg(here, target);
+  const key = walkHeading === null ? 'unknown' : turnKey(angleDiff(bearing, walkHeading));
+  const now = Date.now();
+  const sinceSpeech = now - lastSpeechTime;
+  const turnChanged = key !== lastTurnKey;
+  const progressed = lastSpokenMeters === null || Math.abs(lastSpokenMeters - meters) >= 25;
 
-  const diff = angleDiff(bearingDeg(here, target), walkHeading);
-  speak(`${turnWords(diff)}. ${target.name} is ${meters} meters away.`);
+  // Speak when the direction changes, after 25 meters of progress, or every 25 seconds.
+  // Speaking on every GPS update would be unusable.
+  const shouldSpeak =
+    (turnChanged && sinceSpeech > 4000) ||
+    (progressed && sinceSpeech > 8000) ||
+    sinceSpeech > 25000;
+  if (!shouldSpeak) return;
+
+  lastTurnKey = key;
+  lastSpokenMeters = meters;
+  lastSpeechTime = now;
+
+  if (key === 'unknown') {
+    speak(`${target.name} is ${meters} meters away, toward the ${compassWord(bearing)}. Walk a few steps so I can learn which way you are facing.`);
+  } else {
+    speak(`${turnPhrase(key)}. ${target.name} is ${meters} meters away.`);
+  }
 }
 
 function goToSpot(spot) {
   if (!here) {
-    speak('Press Start GPS first, so I know where you are.');
+    speak('Still finding your position. Wait a moment and try again.');
     return;
   }
-  target = { name: spot.name, lat: spot.lat, lon: spot.lon };
-  lastGuideTime = 0;
-  speak(`Okay. Taking you to ${spot.name}.`).then(() => guide(true));
+  startGuidance({ name: spot.name, lat: spot.lat, lon: spot.lon });
+  speak(`Okay. Taking you to ${spot.name}. I will guide you step by step.`);
 }
 
-/* ---------- Find nearest market or shop ---------- */
+function stopGuidance() {
+  target = null;
+  updateMap();
+  speak('Guidance stopped. GPS is still on.');
+}
+
+/* ---------- Nearest market or shop ---------- */
 async function findNearest() {
   if (!here) {
-    speak('Press Start GPS first, so I know where you are.');
+    speak('Still finding your position. Wait a moment and try again.');
     return;
   }
   speak('Searching for the nearest market or shop. Please wait.');
@@ -355,39 +501,163 @@ out center 200;`;
       .sort((a, b) => a.meters - b.meters);
 
     if (!places.length) {
-      speak(`No market or shop was found within ${SEARCH_METERS / 1000} kilometers. You can save a spot instead.`);
+      speak(`No market or shop was found within ${SEARCH_METERS / 1000} kilometers. You can save this spot instead.`);
       return;
     }
 
     const best = places[0];
-    target = { name: best.name, lat: best.lat, lon: best.lon };
-    lastGuideTime = 0;
-    speak(`The nearest is ${best.name}, about ${Math.round(best.meters)} meters away. Starting guidance.`)
-      .then(() => guide(true));
+    startGuidance({ name: best.name, lat: best.lat, lon: best.lon });
+    speak(`The nearest is ${best.name}, about ${Math.round(best.meters)} meters away. I will guide you step by step.`);
   } catch {
     speak('Could not search right now. Check your internet connection and try again.');
   }
 }
 
-/* ---------- Voice commands ---------- */
-function listenForCommand() {
-  if (!SpeechRec) {
-    speak('Voice commands are not supported on this phone. Please use the buttons.');
-    return;
-  }
-  const rec = new SpeechRec();
-  rec.lang = 'en-US';
-  rec.onresult = e => handleCommand(e.results[0][0].transcript.toLowerCase().trim());
-  rec.onerror = () => speak('I did not hear that. Please try again.');
-  speak('Listening. Say a command.').then(() => rec.start());
+/* ---------- Live map (for sighted helpers) ---------- */
+function ensureMap() {
+  if (map) return true;
+  if (typeof L === 'undefined') return false;
+  map = L.map('map').setView([0, 0], 2);
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    maxZoom: 19,
+    attribution: '&copy; OpenStreetMap contributors'
+  }).addTo(map);
+  trailLine = L.polyline([], { color: '#ffd400', weight: 4 }).addTo(map);
+  targetLine = L.polyline([], { color: '#ff5555', weight: 3, dashArray: '8 8' }).addTo(map);
+  spotLayer = L.layerGroup().addTo(map);
+  return true;
 }
 
-function handleCommand(cmd) {
-  statusEl.textContent = `You said: "${cmd}"`;
+function toggleMap(show) {
+  if (show) {
+    if (!ensureMap()) {
+      speak('The map cannot load right now. Check your internet connection.');
+      return;
+    }
+    document.body.classList.add('with-map');
+    setTimeout(() => {
+      map.invalidateSize();
+      mapCentered = false;
+      updateMap(true);
+      drawSpots();
+    }, 200);
+    speak('Map is showing. It is for sighted helpers. Say hide map to close it.');
+  } else {
+    document.body.classList.remove('with-map');
+    speak('Map is hidden.');
+  }
+}
 
-  if (cmd.includes('stop')) { stopGuidance(); return; }
-  if (cmd.includes('where am i')) { whereAmI(); return; }
-  if (cmd.includes('save')) { startSave(); return; }
+function updateMap(recenter = false) {
+  if (!map || !here || !document.body.classList.contains('with-map')) return;
+  const ll = [here.lat, here.lon];
+
+  if (!userDot) {
+    userDot = L.circleMarker(ll, { radius: 9, color: '#00e5ff', fillColor: '#00e5ff', fillOpacity: 1 }).addTo(map);
+  } else {
+    userDot.setLatLng(ll);
+  }
+
+  trailLine.setLatLngs(trail.map(p => [p.lat, p.lon]));
+  targetLine.setLatLngs(target ? [ll, [target.lat, target.lon]] : []);
+
+  if (recenter || !mapCentered) {
+    map.setView(ll, 17);
+    mapCentered = true;
+  } else {
+    map.panTo(ll);
+  }
+}
+
+function drawSpots() {
+  if (!spotLayer) return;
+  spotLayer.clearLayers();
+  loadSpots().forEach(sp => {
+    L.marker([sp.lat, sp.lon]).bindTooltip(sp.name).addTo(spotLayer);
+  });
+}
+
+/* ---------- Listening and commands ---------- */
+function listen() {
+  if (listening) return;
+  if (!SpeechRec) {
+    speak('Sorry, voice commands are not supported on this phone. Please open Abilyx in Chrome on Android.');
+    return;
+  }
+  speechSynthesis.cancel();
+  listening = true;
+  beep();
+
+  let heard = false;
+  const rec = new SpeechRec();
+  rec.lang = 'en-US';
+  rec.maxAlternatives = 1;
+
+  rec.onresult = e => {
+    heard = true;
+    listening = false;
+    handleCommand(e.results[0][0].transcript.toLowerCase().trim());
+  };
+
+  rec.onerror = e => {
+    heard = true;
+    listening = false;
+    if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
+      speak('Microphone permission is blocked. Allow the microphone for this site in your phone settings, then try again.');
+    } else {
+      speak('I did not hear anything. Tap the screen and try again.');
+    }
+  };
+
+  rec.onend = () => {
+    listening = false;
+    if (!heard) {
+      awaitingName = false;
+      speak('I did not hear anything. Tap the screen and try again.');
+    }
+  };
+
+  statusEl.textContent = 'Listening...';
+  setTimeout(() => {
+    try { rec.start(); } catch { listening = false; }
+  }, 250);
+}
+
+function handleCommand(raw) {
+  const cmd = raw.replace(/[.,!?]/g, '').trim();
+  statusEl.textContent = `You said: ${cmd}`;
+
+  if (awaitingName) { finishNaming(cmd); return; }
+  if (awaitingYesNo) {
+    if (handleYesNo(cmd)) return;
+    awaitingYesNo = false;
+  }
+
+  if (cmd.includes('help')) { speak(HELP_TEXT); return; }
+  if (cmd.includes('repeat')) { speak(lastSpoken); return; }
+  if (cmd.includes('show map')) { toggleMap(true); return; }
+  if (cmd.includes('hide map')) { toggleMap(false); return; }
+  if (cmd.includes('where am i') || cmd.includes('where i am') || cmd.includes('my location')) {
+    whereAmI();
+    return;
+  }
+  if (cmd.startsWith('forget ')) { forgetSpot(cmd.slice(7)); return; }
+
+  if (cmd.startsWith('save')) {
+    const m = cmd.match(/^save (?:my |the |a )?(.+)$/);
+    const name = m ? m[1].trim() : '';
+    const generic = ['this spot', 'this place', 'spot', 'place', 'here', 'this'];
+    if (name && !generic.includes(name)) startRecording(name);
+    else askSpotName();
+    return;
+  }
+
+  if (cmd.includes('list') || cmd.includes('my spots') || cmd.includes('saved spots')) {
+    listSpots();
+    return;
+  }
+  if (cmd === 'stop' || cmd.includes('stop guidance')) { stopGuidance(); return; }
+  if (cmd.includes('turn off') || cmd.includes('stop gps')) { stopAll(); return; }
 
   const spot = loadSpots().find(sp => cmd.includes(sp.name.toLowerCase()));
   if (spot) { goToSpot(spot); return; }
@@ -398,16 +668,35 @@ function handleCommand(cmd) {
     return;
   }
 
-  speak('Sorry, I did not understand. Try: go to the nearest market, go to a saved spot, where am I, save this spot, or stop.');
+  speak('Sorry, I did not understand. Say help to hear the commands.');
 }
 
-/* ---------- Buttons ---------- */
-document.getElementById('startBtn').addEventListener('click', startGPS);
-document.getElementById('whereBtn').addEventListener('click', whereAmI);
-document.getElementById('saveBtn').addEventListener('click', startSave);
-document.getElementById('nearestBtn').addEventListener('click', findNearest);
-document.getElementById('voiceBtn').addEventListener('click', listenForCommand);
-document.getElementById('stopBtn').addEventListener('click', stopAll);
+/* ---------- The whole screen is the button ---------- */
+function onTap() {
+  if (!SpeechRec) {
+    speak('Sorry, voice commands are not supported on this phone. Please open Abilyx in Chrome on Android.');
+    return;
+  }
+
+  if (!firstTapDone) {
+    firstTapDone = true;
+    beginGPS();
+    const firstVisit = !localStorage.getItem(ONBOARD_KEY);
+    if (firstVisit) {
+      localStorage.setItem(ONBOARD_KEY, 'yes');
+      awaitingYesNo = true;
+      speak('Welcome to Abilyx, your voice guide. Would you like to save your house or shop now? Tap, wait for the beep, then say yes or no. You can say help at any time.');
+    } else {
+      speak('Welcome back to Abilyx. Tap, wait for the beep, then speak. Say help to hear the commands.');
+    }
+    return;
+  }
+
+  if (watchId === null) beginGPS();
+  listen();
+}
+
+document.getElementById('talk').addEventListener('click', onTap);
 </script>
 </body>
   </html>
