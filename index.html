@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Abilyx - Live GPS</title>
+<style>
+  body {
+    margin: 0;
+    font-family: Arial, Helvetica, sans-serif;
+    background: #000;
+    color: #fff;
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 24px;
+    gap: 20px;
+  }
+  h1 { font-size: 2.4rem; margin: 0; color: #ffd400; }
+  p.sub { font-size: 1.3rem; margin: 0; }
+  button {
+    width: 100%;
+    max-width: 420px;
+    padding: 28px;
+    font-size: 1.6rem;
+    font-weight: bold;
+    border: 4px solid #ffd400;
+    border-radius: 18px;
+    background: #111;
+    color: #fff;
+    cursor: pointer;
+  }
+  button.primary { background: #ffd400; color: #000; }
+  button:focus { outline: 6px solid #00e5ff; }
+  #status {
+    font-size: 1.4rem;
+    line-height: 1.6;
+    max-width: 420px;
+    text-align: center;
+    min-height: 4em;
+  }
+</style>
+</head>
+<body>
+<h1>Abilyx</h1>
+<p class="sub">Live GPS Voice Guide</p>
+
+<button id="startBtn" class="primary">Start GPS</button>
+<button id="whereBtn">Where am I?</button>
+<button id="stopBtn">Stop GPS</button>
+
+<div id="status" aria-live="polite">Press Start GPS to begin.</div>
+
+<script>
+const statusEl = document.getElementById('status');
+const MOVE_ANNOUNCE_METERS = 15;
+let watchId = null;
+let lastAnnouncedPos = null;
+
+function speak(text) {
+  statusEl.textContent = text;
+  if (!('speechSynthesis' in window)) return;
+  speechSynthesis.cancel();
+  const u = new SpeechSynthesisUtterance(text);
+  u.rate = 0.95;
+  speechSynthesis.speak(u);
+}
+
+function distanceMeters(a, b) {
+  const R = 6371000;
+  const toRad = d => d * Math.PI / 180;
+  const dLat = toRad(b.lat - a.lat);
+  const dLon = toRad(b.lon - a.lon);
+  const h = Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(a.lat)) * Math.cos(toRad(b.lat)) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(h));
+}
+
+function errorMessage(err) {
+  switch (err.code) {
+    case 1: return 'Location permission was denied. Please allow location for this site in your phone settings.';
+    case 2: return 'Your position is not available. Try going outside or turning on location.';
+    case 3: return 'GPS is taking too long. Please try again.';
+    default: return 'A GPS error happened. Please try again.';
+  }
+}
+
+async function getPlaceName(lat, lon) {
+  try {
+    const url = `https://nominatim.openstreetmap.org/reverse?format=json&zoom=18&lat=${lat}&lon=${lon}`;
+    const res = await fetch(url, { headers: { 'Accept-Language': 'en' } });
+    const data = await res.json();
+    if (!data.display_name) return null;
+    return data.display_name.split(',').slice(0, 3).join(',');
+  } catch {
+    return null;
+  }
+}
+
+async function announce(pos, force = false) {
+  const here = { lat: pos.coords.latitude, lon: pos.coords.longitude };
+  const accuracy = Math.round(pos.coords.accuracy);
+
+  if (!force && lastAnnouncedPos &&
+      distanceMeters(lastAnnouncedPos, here) < MOVE_ANNOUNCE_METERS) {
+    return;
+  }
+  lastAnnouncedPos = here;
+
+  const place = await getPlaceName(here.lat, here.lon);
+  const where = place
+    ? `You are near ${place}.`
+    : `Your position is latitude ${here.lat.toFixed(5)}, longitude ${here.lon.toFixed(5)}.`;
+  speak(`${where} GPS accuracy is about ${accuracy} meters.`);
+}
+
+function startGPS() {
+  if (!('geolocation' in navigator)) {
+    speak('Sorry, this phone cannot use GPS.');
+    return;
+  }
+  if (watchId !== null) {
+    speak('GPS is already running.');
+    return;
+  }
+  speak('Starting GPS. Please wait.');
+  watchId = navigator.geolocation.watchPosition(
+    pos => announce(pos),
+    err => speak(errorMessage(err)),
+    { enableHighAccuracy: true, maximumAge: 5000, timeout: 20000 }
+  );
+}
+
+function whereAmI() {
+  if (!('geolocation' in navigator)) {
+    speak('Sorry, this phone cannot use GPS.');
+    return;
+  }
+  speak('Finding your position.');
+  navigator.geolocation.getCurrentPosition(
+    pos => announce(pos, true),
+    err => speak(errorMessage(err)),
+    { enableHighAccuracy: true, timeout: 20000 }
+  );
+}
+
+function stopGPS() {
+  if (watchId !== null) navigator.geolocation.clearWatch(watchId);
+  watchId = null;
+  lastAnnouncedPos = null;
+  speak('GPS stopped.');
+}
+
+document.getElementById('startBtn').addEventListener('click', startGPS);
+document.getElementById('whereBtn').addEventListener('click', whereAmI);
+document.getElementById('stopBtn').addEventListener('click', stopGPS);
+</script>
+</body>
+</html>
