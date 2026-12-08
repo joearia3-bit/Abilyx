@@ -4,7 +4,6 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Abilyx - Voice Guide</title>
-<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
 <style>
   html, body { margin: 0; height: 100%; background: #000; }
   #talk {
@@ -32,6 +31,15 @@
   #talk:focus { outline: 8px solid #00e5ff; outline-offset: -8px; }
   .title { font-size: 2.8rem; font-weight: bold; color: #ffd400; }
   #status { font-size: 1.6rem; line-height: 1.5; text-align: center; max-width: 600px; }
+  #cam {
+    position: fixed;
+    top: 0;
+    left: 0;
+    width: 1px;
+    height: 1px;
+    opacity: 0;
+    pointer-events: none;
+  }
   #mapWrap { display: none; position: fixed; left: 0; right: 0; bottom: 0; height: 66%; z-index: 1; }
   body.with-map #mapWrap { display: block; }
   #map { width: 100%; height: 100%; }
@@ -43,36 +51,52 @@
   <span id="status">Tap anywhere to start. Then wait for the beep and speak.</span>
 </button>
 <div id="mapWrap" aria-hidden="true"><div id="map"></div></div>
+<video id="cam" playsinline muted></video>
 
-<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
 <script>
 const statusEl = document.getElementById('status');
 const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
 const SEARCH_METERS = 2000;
 const PINS_KEY = 'abilyx_saved_spots';
+const PATHS_KEY = 'abilyx_paths';
 const ONBOARD_KEY = 'abilyx_onboarded';
 const ORS_KEY_NAME = 'abilyx_ors_key';
+const GMAPS_KEY_NAME = 'abilyx_gmaps_key';
 const STOP_SECONDS = 20;
 const STOP_RADIUS_M = 8;
 const OFFER_COOLDOWN_MS = 10 * 60 * 1000;
-const OFF_ROUTE_METERS = 40;
-const HELP_TEXT = 'You can say: where am I. Save this spot, or save my house, or save my shop. Nearest market or shop. The name of a saved spot, to be guided there. Next turn. List my spots. Forget a spot, then its name. Stop guidance. Turn off GPS. Show map or hide map. Repeat. Or help.';
+const OFF_ROUTE_ORS_M = 40;
+const OFF_PATH_M = 25;
+const SPEAK_WITHIN_M = 4;
+const OBJECT_HEIGHTS = {
+  person: 1.7, bicycle: 1.0, motorcycle: 1.1, car: 1.5, truck: 3, bus: 3,
+  dog: 0.6, cat: 0.3, horse: 1.6, cow: 1.5, sheep: 0.9, chair: 0.9, bench: 0.9,
+  'potted plant': 0.6, 'fire hydrant': 0.8, 'stop sign': 2, 'traffic light': 3,
+  backpack: 0.5, suitcase: 0.6
+};
+const HELP_TEXT = 'Say: where am I. Save this spot, or save my house. Nearest market or shop. Record path, then a name. Stop recording. Follow, then a path name. Walk back. Start camera. Stop camera. What is ahead. Next turn. Show map. Hide map. The name of a saved spot. List my spots. List my paths. Forget, then a name. Stop guidance. Turn off GPS. Repeat. Or help.';
 
 let watchId = null;
-let here = null;            // latest GPS fix {lat, lon, accuracy}
-let anchor = null;          // fix used to work out walking direction
-let walkHeading = null;     // direction you are walking, degrees from north
-let trail = [];             // recent positions for the map
-let target = null;          // {name, lat, lon}
-let route = null;           // {coords, steps, index, stage} from the walking route
-let routeBusy = false;      // true while a route is being planned or recalculated
+let here = null;              // latest GPS fix {lat, lon, accuracy}
+let anchor = null;
+let walkHeading = null;
+let trail = [];
+let target = null;            // {name, lat, lon, onArrive?}
+let route = null;             // {coords, steps, index, stage, mode}
+let routeBusy = false;
+let routeOff = false;
 let lastReroute = 0;
 let lastTurnKey = null;
 let lastSpokenMeters = null;
 let lastSpeechTime = 0;
-let sampling = null;        // used while recording a spot
+let sampling = null;          // used while recording a spot
+let recording = null;         // used while recording a path
+let lastPathName = null;
 let listening = false;
 let awaitingName = false;
+let nameMode = 'spot';        // 'spot' or 'path'
 let awaitingYesNo = false;
 let firstTapDone = false;
 let lastSpoken = '';
@@ -80,7 +104,13 @@ let stillAnchor = null;
 let stillSince = 0;
 let lastOfferTime = 0;
 let declinedPlaces = [];
-let map = null, mapCentered = false, userDot = null, trailLine = null, routeLine = null, spotLayer = null;
+
+let camStream = null, camVideo = null, detector = null, detecting = false;
+let camTimer = null, camStarting = false, loopId = 0;
+let lastCamWarn = {}, lastPreds = [], lastFrameW = 0, lastFrameH = 0;
+
+let gmap = null, gUser = null, gTrail = null, gRoute = null, gSpots = [];
+let gCentered = false, gmapsLoading = null;
 
 /* ---------- Voice output and audio cues ---------- */
 function speak(text) {
@@ -112,6 +142,9 @@ function beep() {
   } catch {}
 }
 
+function capitalize(s) { return s.charAt(0).toUpperCase() + s.slice(1); }
+function lower(s) { return s.charAt(0).toLowerCase() + s.slice(1); }
+
 /* ---------- Maths ---------- */
 function toRad(d) { return d * Math.PI / 180; }
 
@@ -132,7 +165,7 @@ function bearingDeg(a, b) {
   return (Math.atan2(y, x) * 180 / Math.PI + 360) % 360;
 }
 
-// Positive = target is on your right, negative = on your left
+// Positive = on your right, negative = on your left
 function angleDiff(bearing, heading) {
   return ((bearing - heading + 540) % 360) - 180;
 }
@@ -226,13 +259,13 @@ function onPosition(pos) {
     if (trail.length > 300) trail.shift();
   }
 
-  // Walking direction: updated when you have moved more than 6 meters
   if (!anchor) anchor = fix;
   if (distanceMeters(anchor, fix) > 6) {
     walkHeading = bearingDeg(anchor, fix);
     anchor = fix;
   }
 
+  if (recording) addRecordingPoint(fix);
   updateMap();
 
   if (sampling) {
@@ -248,6 +281,10 @@ function onPosition(pos) {
 }
 
 function stopAll() {
+  if (recording) {
+    speak('Say stop recording first, so your path is saved before GPS turns off.');
+    return;
+  }
   if (watchId !== null) navigator.geolocation.clearWatch(watchId);
   watchId = null;
   here = null;
@@ -260,7 +297,8 @@ function stopAll() {
   awaitingName = false;
   awaitingYesNo = false;
   stillAnchor = null;
-  speak('GPS is off. Tap the screen to turn it back on.');
+  stopCamera(false);
+  speak('GPS and camera are off. Tap the screen to turn GPS back on.');
 }
 
 function whereAmI() {
@@ -311,12 +349,13 @@ function handleYesNo(cmd) {
     return true;
   }
   awaitingName = true;
+  nameMode = 'spot';
   speak('What name should I save this place as? For example: house, shop, or my stall. Wait for the beep, then say the name.')
     .then(listen);
   return true;
 }
 
-function askSpotName() {
+function askName(mode) {
   if (watchId === null) {
     speak('GPS is off. Tap the screen to turn it on, then try again.');
     return;
@@ -326,16 +365,21 @@ function askSpotName() {
     return;
   }
   awaitingName = true;
-  speak('What is the name of this spot? Wait for the beep, then say the name.').then(listen);
+  nameMode = mode;
+  const question = mode === 'path'
+    ? 'What is the name of this path? Wait for the beep, then say the name.'
+    : 'What is the name of this spot? Wait for the beep, then say the name.';
+  speak(question).then(listen);
 }
 
 function finishNaming(raw) {
   awaitingName = false;
   if (!raw.trim()) {
-    speak('I did not get a name. Say save this spot to try again.');
+    speak('I did not get a name. Try again.');
     return;
   }
-  startRecording(raw);
+  if (nameMode === 'path') startPathRecording(raw);
+  else startRecording(raw);
 }
 
 function startRecording(rawName) {
@@ -351,7 +395,6 @@ function startRecording(rawName) {
   speak(`Saving ${name}. Hold still while I record the exact spot.`);
   const current = { name, points: [] };
   sampling = current;
-  // Finish after 30 seconds even if fewer readings arrived
   setTimeout(() => { if (sampling === current) finishSave(); }, 30000);
 }
 
@@ -399,6 +442,152 @@ function forgetSpot(rawName) {
   speak(`Forgot ${n}.`);
 }
 
+/* ---------- Recorded paths for bush tracks (no internet map needed) ---------- */
+function loadPaths() {
+  try { return JSON.parse(localStorage.getItem(PATHS_KEY)) || []; } catch { return []; }
+}
+
+function savePaths(paths) {
+  try {
+    localStorage.setItem(PATHS_KEY, JSON.stringify(paths));
+    return true;
+  } catch {
+    speak('There is not enough phone storage to save this path. Delete an old path and try again.');
+    return false;
+  }
+}
+
+function startPathRecording(rawName) {
+  const name = rawName.replace(/^(my|the|a) /i, '').trim();
+  if (watchId === null) {
+    speak('GPS is off. Tap the screen to turn it on, then try again.');
+    return;
+  }
+  if (!here) {
+    speak('Still finding your position. Wait a moment and try again.');
+    return;
+  }
+  recording = { name, points: [{ lat: here.lat, lon: here.lon }] };
+  speak(`Recording ${name}. Walk the path now. Say stop recording when you arrive.`);
+}
+
+function addRecordingPoint(fix) {
+  if (fix.accuracy > 25) return; // skip weak GPS readings
+  const pts = recording.points;
+  if (distanceMeters(pts[pts.length - 1], fix) >= 3) {
+    pts.push({ lat: fix.lat, lon: fix.lon });
+  }
+}
+
+function finishRecording() {
+  const r = recording;
+  recording = null;
+  if (!r) {
+    speak('You are not recording a path right now.');
+    return;
+  }
+  if (r.points.length < 3) {
+    speak('That path is too short to save. Walk further and try again.');
+    return;
+  }
+  const paths = loadPaths().filter(p => p.name.toLowerCase() !== r.name.toLowerCase());
+  paths.push({ name: r.name, points: r.points.slice(0, 3000) });
+  if (!savePaths(paths)) return;
+  lastPathName = r.name;
+  speak(`Saved ${r.name}. Say follow ${r.name} to walk it, or say walk back to return along it.`);
+}
+
+function listPaths() {
+  const paths = loadPaths();
+  if (!paths.length) {
+    speak('You have no saved paths yet. Say record, then a name, and walk the path.');
+    return;
+  }
+  speak(`You have ${paths.length} saved paths: ${paths.map(p => p.name).join(', ')}. Say follow, then a name.`);
+}
+
+// Turns a recorded trail into a short list of turns (about one point every 15 meters)
+function buildPathSteps(pts) {
+  const wp = [pts[0]];
+  for (const p of pts) {
+    if (distanceMeters(wp[wp.length - 1], p) >= 15) wp.push(p);
+  }
+  const steps = [];
+  for (let i = 1; i < wp.length - 1; i++) {
+    const inB = bearingDeg(wp[i - 1], wp[i]);
+    const outB = bearingDeg(wp[i], wp[i + 1]);
+    const d = angleDiff(outB, inB);
+    if (Math.abs(d) < 40) continue;
+    if (steps.length && distanceMeters(steps[steps.length - 1].startPt, wp[i]) < 12) continue;
+    const side = d > 0 ? 'right' : 'left';
+    const instruction = Math.abs(d) > 120 ? `Turn sharply ${side}` : `Turn ${side}`;
+    steps.push({ instruction, startPt: wp[i] });
+  }
+  return steps;
+}
+
+function beginPathRoute(pts, name, reverse) {
+  const steps = buildPathSteps(pts);
+  route = { coords: pts, steps, index: 0, stage: 0, mode: 'path' };
+  routeOff = false;
+  routeBusy = false;
+  const end = pts[pts.length - 1];
+  target = { name: `the end of ${name}`, lat: end.lat, lon: end.lon };
+  lastTurnKey = null;
+  lastSpokenMeters = null;
+  lastSpeechTime = Date.now();
+  updateMap(true);
+
+  const first = steps.length
+    ? `The first turn is in about ${Math.round(distanceMeters(here, steps[0].startPt))} meters.`
+    : 'There are no turns, so walk straight along the path.';
+  speak(`Following ${name}${reverse ? ' back' : ''}. ${first} I will guide you step by step.`)
+    .then(() => startCamera());
+}
+
+function followPath(rawName, reverse = false) {
+  const name = rawName.replace(/^(my|the|a) /i, '').trim();
+  const p = loadPaths().find(x => x.name.toLowerCase() === name.toLowerCase());
+  if (!p) {
+    speak(`I could not find a path called ${name}. Say list my paths to hear them.`);
+    return;
+  }
+  if (!here) {
+    speak('Still finding your position. Wait a moment and try again.');
+    return;
+  }
+  lastPathName = p.name;
+  const pts = reverse ? [...p.points].reverse() : p.points;
+  const start = pts[0];
+
+  if (distanceMeters(here, start) > 25) {
+    route = null;
+    routeBusy = false;
+    target = {
+      name: `the start of ${p.name}`,
+      lat: start.lat,
+      lon: start.lon,
+      onArrive: () => beginPathRoute(pts, p.name, reverse)
+    };
+    lastTurnKey = null;
+    lastSpokenMeters = null;
+    lastSpeechTime = Date.now();
+    updateMap(true);
+    speak(`Walk to the start of ${p.name} first. I will guide you there in a straight line, so watch for obstacles. Then I will start the path.`)
+      .then(() => startCamera());
+    return;
+  }
+  beginPathRoute(pts, p.name, reverse);
+}
+
+function walkBack() {
+  if (!lastPathName) {
+    speak('Record or follow a path first, then I can walk back along it.');
+    return;
+  }
+  followPath(lastPathName, true);
+}
+
 /* ---------- Asking to save places you stop at ---------- */
 function checkStopped(fix) {
   if (!stillAnchor || distanceMeters(stillAnchor, fix) > STOP_RADIUS_M) {
@@ -407,26 +596,140 @@ function checkStopped(fix) {
     return;
   }
   if ((Date.now() - stillSince) / 1000 < STOP_SECONDS) return;
-  if (awaitingYesNo || awaitingName || listening || sampling) return;
+  if (awaitingYesNo || awaitingName || listening || sampling || recording) return;
   if (Date.now() - lastOfferTime < OFFER_COOLDOWN_MS) return;
   if (declinedPlaces.some(p => distanceMeters(p, fix) < 30)) return;
   if (loadSpots().some(sp => distanceMeters(sp, fix) < 30)) return;
-  stillSince = Date.now(); // wait another full period before asking again
+  stillSince = Date.now();
   offerToSave('You have stopped here. Would you like to save this place? Tap, then say yes or no.');
 }
 
-/* ---------- Walking routes ---------- */
-function getRouteKey() {
-  let key = localStorage.getItem(ORS_KEY_NAME);
+/* ---------- Real-time camera obstacle warnings ---------- */
+async function startCamera() {
+  if (camStream || camStarting) return;
+  if (typeof cocoSsd === 'undefined' || typeof tf === 'undefined') {
+    speak('The obstacle detector did not load. Check your internet connection and reload the page.');
+    return;
+  }
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    speak('This phone cannot open the camera in a browser. Try Chrome.');
+    return;
+  }
+
+  camStarting = true;
+  try {
+    camStream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: 'environment' } },
+      audio: false
+    });
+    camVideo = document.getElementById('cam');
+    camVideo.srcObject = camStream;
+    await camVideo.play();
+
+    if (!detector) {
+      speak('Loading the obstacle detector. Please wait a moment.');
+      detector = await cocoSsd.load({ base: 'lite_mobilenet_v2' });
+    }
+    speak('Camera is on. I will warn you about people, animals, vehicles and objects ahead.');
+    loopId++;
+    runDetection(loopId);
+  } catch {
+    stopCamera(false);
+    speak('The camera could not start. Allow camera access for this site, then try again.');
+  } finally {
+    camStarting = false;
+  }
+}
+
+function stopCamera(announce = true) {
+  loopId++;
+  if (camTimer) clearTimeout(camTimer);
+  camTimer = null;
+  if (camStream) camStream.getTracks().forEach(t => t.stop());
+  camStream = null;
+  if (camVideo) camVideo.srcObject = null;
+  if (announce) speak('Camera is off.');
+}
+
+async function runDetection(id) {
+  if (id !== loopId || !camStream || !detector) return;
+
+  if (!detecting && !listening && camVideo.readyState >= 2) {
+    detecting = true;
+    try {
+      const preds = await detector.detect(camVideo);
+      if (id !== loopId) return;
+      lastPreds = preds;
+      lastFrameW = camVideo.videoWidth;
+      lastFrameH = camVideo.videoHeight;
+      warnAbout(describe(preds, lastFrameW, lastFrameH));
+    } catch {
+      // skip this frame and keep going
+    } finally {
+      detecting = false;
+    }
+  }
+  if (id === loopId) camTimer = setTimeout(() => runDetection(id), 120);
+}
+
+// Turns raw detections into height-based distance estimates and zones
+function describe(preds, w, h) {
+  const focal = 0.9 * h; // rough estimate for a phone camera
+  return preds
+    .filter(p => p.score >= 0.5)
+    .map(p => {
+      const [x, , bw, bh] = p.bbox;
+      const cx = x + bw / 2;
+      const zone = cx < w / 3 ? 'on your left' : (cx > (2 * w) / 3 ? 'on your right' : 'straight ahead');
+      const realH = OBJECT_HEIGHTS[p.class] || 1.0;
+      const meters = Math.max(0.5, (realH * focal) / Math.max(bh, 1));
+      return { cls: p.class, zone, meters };
+    });
+}
+
+function warnAbout(items) {
+  if (listening) return;
+  const now = Date.now();
+  const close = items
+    .filter(it => it.meters <= SPEAK_WITHIN_M)
+    .sort((a, b) => a.meters - b.meters);
+
+  for (const it of close) {
+    const key = it.cls + '|' + it.zone;
+    if (now - (lastCamWarn[key] || 0) < 4000) continue;
+    lastCamWarn[key] = now;
+    const stop = it.meters < 2 && it.zone === 'straight ahead' ? 'Stop. ' : '';
+    speak(`${stop}${capitalize(it.cls)}, about ${Math.round(it.meters)} meters, ${it.zone}.`);
+    return; // one warning at a time, the closest first
+  }
+}
+
+function whatIsAhead() {
+  if (!camStream) {
+    speak('The camera is off. Say start camera first.');
+    return;
+  }
+  const items = describe(lastPreds, lastFrameW, lastFrameH).sort((a, b) => a.meters - b.meters);
+  if (!items.length) {
+    speak('I do not see any known objects right now. Remember, I cannot see holes, logs, rocks or water. Check the ground with your cane.');
+    return;
+  }
+  const parts = items.slice(0, 4).map(it => `${it.cls} about ${Math.round(it.meters)} meters ${it.zone}`);
+  speak(`I can see: ${parts.join('; ')}. Remember, I cannot see holes, logs, rocks or water.`);
+}
+
+/* ---------- Walking routes (roads, where mapped) ---------- */
+function getKey(storageName, question) {
+  let key = localStorage.getItem(storageName);
   if (!key) {
-    key = (prompt('Helper: paste your free OpenRouteService key once. Leave blank to use straight-line guidance.') || '').trim();
-    if (key) localStorage.setItem(ORS_KEY_NAME, key);
+    key = (prompt(question) || '').trim();
+    if (key) localStorage.setItem(storageName, key);
   }
   return key || null;
 }
 
 async function fetchRoute(from, to) {
-  const key = getRouteKey();
+  const key = getKey(ORS_KEY_NAME, 'Helper: paste your OpenRouteService key once. Leave blank to skip road routes.');
   if (!key) throw new Error('no key');
 
   const res = await fetch('https://api.openrouteservice.org/v2/directions/foot-walking/geojson', {
@@ -448,7 +751,7 @@ async function fetchRoute(from, to) {
     instruction: s.instruction,
     startPt: coords[s.way_points[0]]
   }));
-  return { coords, steps, index: 0, stage: 0 };
+  return { coords, steps, index: 0, stage: 0, mode: 'road' };
 }
 
 async function planRoute() {
@@ -463,8 +766,8 @@ async function planRoute() {
   } catch (err) {
     route = null;
     speak(err.message === 'no key'
-      ? 'No walking route key is set, so I will guide you in a straight line. That can lead through buildings or roads, so use care.'
-      : 'I could not get a walking route. I will guide you in a straight line. Use care.');
+      ? 'No road route key is set, so I will guide you in a straight line. Watch for paths, obstacles, and drops.'
+      : 'I could not get a road route. I will guide you in a straight line. Watch for obstacles.');
   }
   routeBusy = false;
 }
@@ -484,21 +787,42 @@ async function reroute() {
 
 function guideRoute() {
   const now = Date.now();
+  const isPath = route.mode === 'path';
+  const limit = isPath ? OFF_PATH_M : OFF_ROUTE_ORS_M;
+  const offBy = distanceToLine(here, route.coords);
 
-  if (distanceToLine(here, route.coords) > OFF_ROUTE_METERS) {
-    if (now - lastReroute > 20000) {
+  if (offBy > limit) {
+    if (isPath) {
+      if (!routeOff && now - lastSpeechTime > 6000) {
+        routeOff = true;
+        lastSpeechTime = now;
+        speak('You are off the path. Stop, and turn slowly until I say you are back on track.');
+      }
+    } else if (now - lastReroute > 20000) {
       lastReroute = now;
       reroute();
     }
     return;
   }
 
+  if (routeOff) {
+    routeOff = false;
+    lastSpeechTime = now;
+    speak('Back on the path.');
+    return;
+  }
+
   const step = route.steps[route.index];
-  if (!step) return;
+  if (!step) {
+    if (now - lastSpeechTime > 30000) {
+      lastSpeechTime = now;
+      speak(`Keep going. About ${Math.round(distanceMeters(here, target))} meters to the end.`);
+    }
+    return;
+  }
 
   const d = distanceMeters(here, step.startPt);
   const sinceSpeech = now - lastSpeechTime;
-
   const advance = () => {
     route.index++;
     route.stage = 0;
@@ -510,7 +834,7 @@ function guideRoute() {
       speak(`${step.instruction}.`);
       advance();
     } else if (d <= 60 && sinceSpeech > 3000) {
-      speak(`In about ${roundTo5(d)} meters, ${step.instruction}.`);
+      speak(`In about ${roundTo5(d)} meters, ${lower(step.instruction)}.`);
       route.stage = 1;
       lastSpeechTime = now;
     }
@@ -519,7 +843,7 @@ function guideRoute() {
       speak(`${step.instruction}.`);
       advance();
     } else if (sinceSpeech > 30000) {
-      speak(`Keep walking. In about ${roundTo5(d)} meters, ${step.instruction}.`);
+      speak(`Keep going. In about ${roundTo5(d)} meters, ${lower(step.instruction)}.`);
       lastSpeechTime = now;
     }
   }
@@ -527,12 +851,12 @@ function guideRoute() {
 
 function sayNextTurn() {
   if (!route || !here) {
-    speak('No walking route is active right now.');
+    speak('No route is active right now.');
     return;
   }
   const step = route.steps[route.index];
   if (!step) {
-    speak('You are nearly at your destination.');
+    speak('There are no more turns. Keep going to the end.');
     return;
   }
   const d = Math.round(distanceMeters(here, step.startPt));
@@ -544,6 +868,7 @@ function startGuidance(t, intro) {
   target = t;
   route = null;
   routeBusy = true;
+  routeOff = false;
   lastTurnKey = null;
   lastSpokenMeters = null;
   lastSpeechTime = Date.now();
@@ -557,13 +882,18 @@ function guide() {
   const dist = distanceMeters(here, target);
   const arriveRadius = Math.min(Math.max(8, here.accuracy), 15);
   if (dist <= arriveRadius) {
-    const name = target.name;
-    const alreadySaved = loadSpots().some(sp => distanceMeters(sp, here) < 30);
+    const t = target;
     target = null;
     route = null;
     updateMap();
-    if (alreadySaved) speak(`You have arrived at ${name}.`);
-    else offerToSave(`You have arrived at ${name}. Would you like to save this place? Tap, then say yes or no.`);
+
+    if (t.onArrive) {
+      t.onArrive();
+      return;
+    }
+    const alreadySaved = loadSpots().some(sp => distanceMeters(sp, here) < 30);
+    if (alreadySaved) speak(`You have arrived at ${t.name}.`);
+    else offerToSave(`You have arrived at ${t.name}. Would you like to save this place? Tap, then say yes or no.`);
     return;
   }
 
@@ -572,7 +902,7 @@ function guide() {
     return;
   }
 
-  // Straight-line fallback when no walking route is available
+  // Straight-line fallback when there is no route
   const meters = Math.round(dist);
   const bearing = bearingDeg(here, target);
   const key = walkHeading === null ? 'unknown' : turnKey(angleDiff(bearing, walkHeading));
@@ -605,7 +935,7 @@ function goToSpot(spot) {
   }
   startGuidance(
     { name: spot.name, lat: spot.lat, lon: spot.lon },
-    `Okay. Taking you to ${spot.name}. Planning a walking route.`
+    `Okay. Taking you to ${spot.name}.`
   );
 }
 
@@ -664,38 +994,61 @@ out center 200;`;
     const best = places[0];
     startGuidance(
       { name: best.name, lat: best.lat, lon: best.lon },
-      `The nearest is ${best.name}, about ${Math.round(best.meters)} meters away. Planning a walking route.`
+      `The nearest is ${best.name}, about ${Math.round(best.meters)} meters away. Planning a route.`
     );
   } catch {
     speak('Could not search right now. Check your internet connection and try again.');
   }
 }
 
-/* ---------- Live map (for sighted helpers) ---------- */
-function ensureMap() {
-  if (map) return true;
-  if (typeof L === 'undefined') return false;
-  map = L.map('map').setView([0, 0], 2);
-  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
-    maxZoom: 19,
-    attribution: '&copy; OpenStreetMap contributors'
-  }).addTo(map);
-  trailLine = L.polyline([], { color: '#ffd400', weight: 4 }).addTo(map);
-  routeLine = L.polyline([], { color: '#00aaff', weight: 6 }).addTo(map);
-  spotLayer = L.layerGroup().addTo(map);
+/* ---------- Live Google Maps view (for sighted helpers) ---------- */
+function loadGoogleMaps(key) {
+  if (window.google && window.google.maps) return Promise.resolve();
+  if (gmapsLoading) return gmapsLoading;
+  gmapsLoading = new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = `https://maps.googleapis.com/maps/api/js?key=${encodeURIComponent(key)}`;
+    s.async = true;
+    s.onload = resolve;
+    s.onerror = () => reject(new Error('maps failed'));
+    document.head.appendChild(s);
+  });
+  return gmapsLoading;
+}
+
+async function ensureMap() {
+  if (gmap) return true;
+  const key = getKey(GMAPS_KEY_NAME, 'Helper: paste your Google Maps API key once. It is saved on this phone only.');
+  if (!key) {
+    speak('The live map needs a Google Maps key. A helper can add it once.');
+    return false;
+  }
+  try {
+    await loadGoogleMaps(key);
+  } catch {
+    speak('The Google map could not load. Check the key and your internet connection.');
+    return false;
+  }
+  gmap = new google.maps.Map(document.getElementById('map'), {
+    center: here ? { lat: here.lat, lng: here.lon } : { lat: 0, lng: 0 },
+    zoom: here ? 17 : 2,
+    mapTypeId: 'hybrid',
+    streetViewControl: false,
+    fullscreenControl: false
+  });
+  gTrail = new google.maps.Polyline({ map: gmap, strokeColor: '#ffd400', strokeWeight: 4 });
+  gRoute = new google.maps.Polyline({ map: gmap, strokeColor: '#00aaff', strokeWeight: 6 });
   return true;
 }
 
-function toggleMap(show) {
+async function toggleMap(show) {
   if (show) {
-    if (!ensureMap()) {
-      speak('The map cannot load right now. Check your internet connection.');
-      return;
-    }
+    const ok = await ensureMap();
+    if (!ok) return;
     document.body.classList.add('with-map');
     setTimeout(() => {
-      map.invalidateSize();
-      mapCentered = false;
+      google.maps.event.trigger(gmap, 'resize');
+      gCentered = false;
       updateMap(true);
       drawSpots();
     }, 200);
@@ -707,32 +1060,47 @@ function toggleMap(show) {
 }
 
 function updateMap(recenter = false) {
-  if (!map || !here || !document.body.classList.contains('with-map')) return;
-  const ll = [here.lat, here.lon];
+  if (!gmap || !here || !document.body.classList.contains('with-map')) return;
+  const pos = { lat: here.lat, lng: here.lon };
 
-  if (!userDot) {
-    userDot = L.circleMarker(ll, { radius: 9, color: '#00e5ff', fillColor: '#00e5ff', fillOpacity: 1 }).addTo(map);
+  if (!gUser) {
+    gUser = new google.maps.Marker({
+      position: pos,
+      map: gmap,
+      title: 'You',
+      icon: {
+        path: google.maps.SymbolPath.CIRCLE,
+        scale: 9,
+        fillColor: '#00e5ff',
+        fillOpacity: 1,
+        strokeColor: '#000000',
+        strokeWeight: 2
+      }
+    });
   } else {
-    userDot.setLatLng(ll);
+    gUser.setPosition(pos);
   }
 
-  trailLine.setLatLngs(trail.map(p => [p.lat, p.lon]));
-  routeLine.setLatLngs(route ? route.coords.map(p => [p.lat, p.lon]) : []);
+  gTrail.setPath(trail.map(p => ({ lat: p.lat, lng: p.lon })));
+  gRoute.setPath(route ? route.coords.map(p => ({ lat: p.lat, lng: p.lon })) : []);
 
-  if (recenter || !mapCentered) {
-    map.setView(ll, 17);
-    mapCentered = true;
+  if (recenter || !gCentered) {
+    gmap.setCenter(pos);
+    gmap.setZoom(18);
+    gCentered = true;
   } else {
-    map.panTo(ll);
+    gmap.panTo(pos);
   }
 }
 
 function drawSpots() {
-  if (!spotLayer) return;
-  spotLayer.clearLayers();
-  loadSpots().forEach(sp => {
-    L.marker([sp.lat, sp.lon]).bindTooltip(sp.name).addTo(spotLayer);
-  });
+  if (!gmap) return;
+  gSpots.forEach(m => m.setMap(null));
+  gSpots = loadSpots().map(sp => new google.maps.Marker({
+    position: { lat: sp.lat, lng: sp.lon },
+    map: gmap,
+    title: sp.name
+  }));
 }
 
 /* ---------- Listening and commands ---------- */
@@ -793,6 +1161,23 @@ function handleCommand(raw) {
 
   if (cmd.includes('help')) { speak(HELP_TEXT); return; }
   if (cmd.includes('repeat')) { speak(lastSpoken); return; }
+
+  if (cmd.includes('stop recording')) { finishRecording(); return; }
+  if (cmd.includes('record')) { askName('path'); return; }
+  if (cmd.includes('walk back')) { walkBack(); return; }
+  if (cmd.startsWith('follow ')) { followPath(cmd.slice(7)); return; }
+  if (cmd.includes('list') && cmd.includes('path')) { listPaths(); return; }
+
+  if (cmd.includes('camera on') || cmd.includes('start camera') || cmd.includes('turn on camera')) {
+    startCamera();
+    return;
+  }
+  if (cmd.includes('camera off') || cmd.includes('stop camera') || cmd.includes('turn off camera')) {
+    stopCamera();
+    return;
+  }
+  if (cmd.includes('ahead') || cmd.includes('what can you see')) { whatIsAhead(); return; }
+
   if (cmd.includes('next turn') || cmd.includes('what next')) { sayNextTurn(); return; }
   if (cmd.includes('show map')) { toggleMap(true); return; }
   if (cmd.includes('hide map')) { toggleMap(false); return; }
@@ -807,7 +1192,7 @@ function handleCommand(raw) {
     const name = m ? m[1].trim() : '';
     const generic = ['this spot', 'this place', 'spot', 'place', 'here', 'this'];
     if (name && !generic.includes(name)) startRecording(name);
-    else askSpotName();
+    else askName('spot');
     return;
   }
 
