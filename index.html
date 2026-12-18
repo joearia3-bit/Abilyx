@@ -136,12 +136,11 @@ for (let n = 1; n <= 9; n++) PHRASES.push({ key: 'num_' + n, text: String(n) });
 for (let n = 10; n <= 100; n += 10) PHRASES.push({ key: 'num_' + n, text: String(n) });
 
 // The touch menu. Single tap moves down the list, press and hold chooses.
-let menuSavedSpeech = '';
 const MENU = [
   { key: 'menu_next_turn', text: 'Next turn', run: () => sayNextTurn() },
   { key: 'menu_where', text: 'Where am I', run: () => whereAmI() },
   { key: 'menu_emergency', text: 'Emergency', run: () => prepareEmergency() },
-  { key: 'menu_repeat', text: 'Repeat', run: () => speak(menuSavedSpeech || 'Nothing to repeat yet.') },
+  { key: 'menu_repeat', text: 'Repeat', run: () => speak(lastSpoken || 'Nothing to repeat yet.') },
   { key: 'menu_camera', text: 'Camera on or off', run: () => (camStream ? stopCamera() : startCamera()) },
   { key: 'menu_save_place', text: 'Save this place', run: () => saveQuickSpot() },
   { key: 'menu_close_item', text: 'Close menu', run: () => {} }
@@ -1365,9 +1364,23 @@ function startGuidance(t, intro) {
   speak(intro).then(planRoute);
 }
 
+function stopGuidance() {
+  if (!target) {
+    speak('Guidance is not running.');
+    return;
+  }
+  target = null;
+  route = null;
+  routeBusy = false;
+  routeOff = false;
+  updateMap(true);
+  speak('Guidance stopped. Say a place name to start again.');
+}
+
 function guide() {
   if (listening || awaitingYesNo || routeBusy || !here || !target) return;
 
+  const now = Date.now();
   const dist = distanceMeters(here, target);
   const arriveRadius = Math.min(Math.max(8, here.accuracy), 15);
   if (dist <= arriveRadius) {
@@ -1382,4 +1395,389 @@ function guide() {
     }
     const alreadySaved = loadSpots().some(sp => distanceMeters(sp, here) < 30);
     if (alreadySaved) speak(`You have arrived at ${t.name}.`);
-    else offerToSave(`You have arrived at $
+    else offerToSave(`You have arrived at ${t.name}. Would you like to save this place? Tap, then say yes or no.`);
+    return;
+  }
+
+  if (route) {
+    guideRoute();
+    return;
+  }
+
+  // No road route: guide in a straight line, using the direction you are walking
+  const bearing = bearingDeg(here, target);
+  const diff = walkHeading === null ? null : angleDiff(bearing, walkHeading);
+  const key = turnKey(diff);
+  if (key !== lastTurnKey || now - lastSpeechTime > 15000) {
+    lastTurnKey = key;
+    lastSpeechTime = now;
+    const direction = key === 'unknown' ? `Head ${compassWord(bearing)}` : turnPhrase(key);
+    speak(`${direction}. About ${roundTo5(dist)} meters to ${target.name}.`);
+  }
+}
+
+/* ---------- Nearest market or shop (uses OpenStreetMap data) ---------- */
+async function findNearest(cmd) {
+  if (!here) {
+    speak('Still finding your position. Wait a moment and try again.');
+    return;
+  }
+  const label = /market|stall/.test(cmd) ? 'market' : 'shop';
+  speak(`Looking for the nearest ${label}.`);
+
+  const around = `(around:${SEARCH_METERS},${here.lat},${here.lon})`;
+  const q = `[out:json][timeout:15];(node["shop"]${around};node["amenity"="marketplace"]${around};);out body 30;`;
+  try {
+    const res = await fetch('https://overpass-api.de/api/interpreter', {
+      method: 'POST',
+      body: 'data=' + encodeURIComponent(q)
+    });
+    const data = await res.json();
+    let best = null;
+    let bestD = Infinity;
+    for (const el of data.elements || []) {
+      const d = distanceMeters(here, el);
+      if (d < bestD) {
+        bestD = d;
+        best = el;
+      }
+    }
+    if (!best) {
+      speak(`I could not find a ${label} within ${SEARCH_METERS / 1000} kilometers.`);
+      return;
+    }
+    const name = best.tags && best.tags.name ? best.tags.name : `unnamed ${label}`;
+    startGuidance(
+      { name, lat: best.lat, lon: best.lon },
+      `The nearest ${label} is ${name}, about ${roundDist(bestD)} meters away. Guiding you there.`
+    );
+  } catch {
+    speak(`I could not search for a ${label}. Check your internet connection and try again.`);
+  }
+}
+
+/* ---------- Live map (Google Maps, needs a key) ---------- */
+function loadGoogleMaps() {
+  if (gmapsLoading) return gmapsLoading;
+  const key = getKey(GMAPS_KEY_NAME, 'Helper: paste your Google Maps API key once. Leave blank to skip the map.');
+  if (!key) return Promise.reject(new Error('no key'));
+
+  gmapsLoading = new Promise((resolve, reject) => {
+    window.initAbilyxMap = () => resolve();
+    const s = document.createElement('script');
+    s.src = `https://maps.googleapis.com/maps/api/js?key=${encodeURIComponent(key)}&callback=initAbilyxMap`;
+    s.async = true;
+    s.onerror = () => {
+      gmapsLoading = null;
+      reject(new Error('load failed'));
+    };
+    document.head.appendChild(s);
+  });
+  return gmapsLoading;
+}
+
+function ensureMap() {
+  if (gmap) return Promise.resolve();
+  return loadGoogleMaps().then(() => {
+    const start = here ? { lat: here.lat, lng: here.lon } : { lat: -9.44, lng: 147.18 };
+    gmap = new google.maps.Map(document.getElementById('map'), {
+      center: start,
+      zoom: 17,
+      disableDefaultUI: true,
+      gestureHandling: 'greedy'
+    });
+    // If the helper drags the map, stop following the position until the map is shown again
+    gmap.addListener('dragstart', () => { gCentered = true; });
+    gUser = new google.maps.Marker({
+      map: gmap,
+      title: 'You',
+      icon: {
+        path: google.maps.SymbolPath.CIRCLE,
+        scale: 9,
+        fillColor: '#00e5ff',
+        fillOpacity: 1,
+        strokeColor: '#000000',
+        strokeWeight: 2
+      }
+    });
+    gTrail = new google.maps.Polyline({ map: gmap, strokeColor: '#ffd400', strokeWeight: 4 });
+    gRoute = new google.maps.Polyline({ map: gmap, strokeColor: '#00e5ff', strokeWeight: 5 });
+    drawSpots();
+  });
+}
+
+function showMap() {
+  document.body.classList.add('with-map');
+  ensureMap()
+    .then(() => {
+      google.maps.event.trigger(gmap, 'resize');
+      updateMap(true);
+      speak('Map is showing.');
+    })
+    .catch(err => {
+      document.body.classList.remove('with-map');
+      speak(err.message === 'no key'
+        ? 'No Google Maps key is set, so the map cannot show. Say show map again to add the key.'
+        : 'The map could not load. Check your internet connection.');
+    });
+}
+
+function hideMap() {
+  document.body.classList.remove('with-map');
+  speak('Map hidden.');
+}
+
+function updateMap(force = false) {
+  if (!gmap) return;
+  if (force) gCentered = false;
+
+  if (here) {
+    const p = { lat: here.lat, lng: here.lon };
+    gUser.setPosition(p);
+    gTrail.setPath(trail.map(t => ({ lat: t.lat, lng: t.lon })));
+    if (!gCentered) gmap.panTo(p);
+  }
+
+  const line = route ? route.coords : (here && target ? [here, target] : []);
+  gRoute.setPath(line.map(c => ({ lat: c.lat, lng: c.lon })));
+}
+
+function drawSpots() {
+  if (!gmap) return;
+  gSpots.forEach(m => m.setMap(null));
+  gSpots = loadSpots().map(sp => new google.maps.Marker({
+    map: gmap,
+    position: { lat: sp.lat, lng: sp.lon },
+    title: sp.name,
+    label: sp.name.charAt(0).toUpperCase()
+  }));
+}
+
+/* ---------- Voice commands ---------- */
+function listen() {
+  if (listening) return;
+  if (!SpeechRec) {
+    statusEl.textContent = 'Voice commands need Chrome with internet. Press and hold the screen for the menu.';
+    return;
+  }
+  speechSynthesis.cancel();
+  const rec = new SpeechRec();
+  rec.lang = 'en-US';
+  rec.interimResults = false;
+  rec.maxAlternatives = 1;
+  rec.continuous = false;
+
+  listening = true;
+  beep();
+  statusEl.textContent = 'Listening...';
+
+  let heard = false;
+  rec.onresult = e => {
+    heard = true;
+    listening = false;
+    handleSpeech(e.results[0][0].transcript);
+  };
+  rec.onerror = () => { listening = false; };
+  rec.onend = () => {
+    listening = false;
+    if (!heard) statusEl.textContent = 'I did not hear anything. Tap the screen and speak again.';
+  };
+  try {
+    rec.start();
+  } catch {
+    listening = false;
+  }
+}
+
+function handleSpeech(raw) {
+  const cmd = raw.toLowerCase().replace(/[.,!?]/g, '').trim();
+
+  if (awaitingNote) { saveNote(raw); return; }
+  if (awaitingName) {
+    if (/\bcancel\b/.test(cmd)) {
+      awaitingName = false;
+      speak('Cancelled.');
+      return;
+    }
+    finishNaming(raw);
+    return;
+  }
+  if (awaitingYesNo) {
+    if (handleYesNo(cmd)) return;
+    awaitingYesNo = false;
+  }
+  if (!cmd) {
+    speak('I did not catch that. Tap the screen and try again.');
+    return;
+  }
+
+  if (cmd === 'help' || cmd === 'commands' || cmd === 'what can i say') { speak(HELP_TEXT); return; }
+  if (cmd === 'repeat') { speak(lastSpoken || 'Nothing to repeat yet.'); return; }
+  if (/^where am i$|^where$|^what is my location$/.test(cmd)) { whereAmI(); return; }
+  if (cmd === 'emergency') { prepareEmergency(); return; }
+  if (/^call (my )?(helper|contact)$/.test(cmd)) { callContact(); return; }
+  if (cmd === 'set contacts') { setContacts(); return; }
+
+  if (/^save (this spot|this place|this)$/.test(cmd)) { askName('spot'); return; }
+  const saveMatch = cmd.match(/^save (?:my |the |a )?(.+)$/);
+  if (saveMatch) { startRecording(saveMatch[1]); return; }
+
+  if (/nearest/.test(cmd) && /market|shop|stall/.test(cmd)) { findNearest(cmd); return; }
+
+  if (cmd === 'record voices' || cmd === 'record my voices') { startVoiceRecorder(); return; }
+  if (/^record path/.test(cmd)) { askName('path'); return; }
+  if (cmd === 'stop recording' || cmd === 'finish path') { finishRecording(); return; }
+  if (cmd === 'add note' || cmd === 'add a note') { askNote(); return; }
+  if (cmd === 'list notes') { listNotes(); return; }
+
+  if (cmd === 'start camera') { startCamera(); return; }
+  if (cmd === 'stop camera') { stopCamera(); return; }
+  if (cmd === 'what is ahead' || cmd === 'what is in front of me') { whatIsAhead(); return; }
+  if (cmd === 'next turn') { sayNextTurn(); return; }
+  if (cmd === 'show map') { showMap(); return; }
+  if (cmd === 'hide map') { hideMap(); return; }
+
+  if (cmd === 'list my spots') { listSpots(); return; }
+  if (cmd === 'list my paths') { listPaths(); return; }
+  const forgetMatch = cmd.match(/^forget (.+)$/);
+  if (forgetMatch) { forgetSpot(forgetMatch[1]); return; }
+  const followMatch = cmd.match(/^follow (.+)$/);
+  if (followMatch) { followPath(followMatch[1]); return; }
+  if (cmd === 'walk back') { walkBack(); return; }
+
+  if (cmd === 'stop guidance') { stopGuidance(); return; }
+  if (cmd === 'turn off gps' || cmd === 'stop gps') { stopAll(); return; }
+  if (cmd === 'turn on gps' || cmd === 'start gps') {
+    beginGPS();
+    speak('GPS is on.');
+    return;
+  }
+
+  // A saved spot name, such as "house" or "take me to house"
+  const wanted = cmd.replace(/^(take me to|go to|guide me to) /, '').replace(/^(my|the|a) /, '').trim();
+  const spot = loadSpots().find(sp => sp.name.toLowerCase() === wanted);
+  if (spot) {
+    startGuidance(
+      { name: spot.name, lat: spot.lat, lon: spot.lon },
+      `Guiding you to ${spot.name}.`
+    );
+    return;
+  }
+
+  speak('I did not understand that. Say help to hear the commands.');
+}
+
+/* ---------- Tap, press and hold ---------- */
+function openMenu() {
+  menuOpen = true;
+  menuIndex = 0;
+  clearTimeout(menuTimer);
+  menuTimer = setTimeout(() => {
+    if (menuOpen) closeMenu(true);
+  }, MENU_TIMEOUT_MS);
+  sayWithClip(MENU[0].key, MENU[0].text, '');
+}
+
+function nextMenuItem() {
+  menuIndex = (menuIndex + 1) % MENU.length;
+  clearTimeout(menuTimer);
+  menuTimer = setTimeout(() => {
+    if (menuOpen) closeMenu(true);
+  }, MENU_TIMEOUT_MS);
+  sayWithClip(MENU[menuIndex].key, MENU[menuIndex].text, '');
+}
+
+function closeMenu(say) {
+  menuOpen = false;
+  clearTimeout(menuTimer);
+  if (say) sayWithClip('menu_close', 'Menu closed', '');
+}
+
+function onLongPress() {
+  if (voiceState) {
+    if (!voiceState.recording) skipVoicePhrase();
+    return;
+  }
+  if (menuOpen) {
+    const item = MENU[menuIndex];
+    closeMenu(false);
+    item.run();
+    return;
+  }
+  openMenu();
+}
+
+function onTap(count) {
+  if (menuOpen) {
+    if (count > 1) closeMenu(true);
+    else nextMenuItem();
+    return;
+  }
+  if (voiceState) {
+    voiceTap();
+    return;
+  }
+  if (!firstTapDone) {
+    firstTapDone = true;
+    beginGPS();
+    speak('GPS is on. Say help to hear the voice commands.').then(listen);
+    return;
+  }
+  if (pendingAction) {
+    const p = pendingAction;
+    pendingAction = null;
+    if (Date.now() < p.expires) {
+      speak('Opening now.');
+      window.location.href = p.url;
+      return;
+    }
+  }
+  if (count > 1 || listening) return;
+  listen();
+}
+
+talkEl.addEventListener('pointerdown', () => {
+  longPressed = false;
+  clearTimeout(pressTimer);
+  pressTimer = setTimeout(() => {
+    longPressed = true;
+    clearTimeout(tapTimer);
+    tapCount = 0;
+    onLongPress();
+  }, LONG_PRESS_MS);
+});
+
+talkEl.addEventListener('pointerup', () => {
+  clearTimeout(pressTimer);
+  if (longPressed) return;
+  tapCount++;
+  clearTimeout(tapTimer);
+  tapTimer = setTimeout(() => {
+    const n = tapCount;
+    tapCount = 0;
+    onTap(n);
+  }, TAP_WAIT_MS);
+});
+
+talkEl.addEventListener('pointercancel', () => clearTimeout(pressTimer));
+talkEl.addEventListener('contextmenu', e => e.preventDefault());
+
+/* ---------- Page events ---------- */
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    releaseCamera();
+  } else if (cameraWanted && !camStream && detector && watchId !== null) {
+    startCamera(true);
+  }
+});
+
+window.addEventListener('offline', () => {
+  sayWithClip('offline_mode', 'You are offline. Press and hold the screen for the menu.', '');
+});
+
+window.addEventListener('online', () => {
+  sayWithClip('online_back', 'Internet is back.', '');
+});
+</script>
+</body>
+</html>
